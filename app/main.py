@@ -1,5 +1,26 @@
 """FastAPI application entry point."""
 
+import sys
+
+# Silence Windows asyncio WinError 10054 on client socket disconnection
+if sys.platform == "win32":
+    try:
+        from asyncio.proactor_events import _ProactorBasePipeTransport
+        from functools import wraps
+
+        _orig_call_conn_lost = _ProactorBasePipeTransport._call_connection_lost
+
+        @wraps(_orig_call_conn_lost)
+        def _silent_conn_lost(self, exc):
+            try:
+                _orig_call_conn_lost(self, exc)
+            except (ConnectionResetError, OSError):
+                pass
+
+        _ProactorBasePipeTransport._call_connection_lost = _silent_conn_lost
+    except Exception:
+        pass
+
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 from fastapi import FastAPI
@@ -68,6 +89,44 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 tracking_collection_name=settings.INDEXING_TRACKING_COLLECTION_NAME,
             )
             await indexing_repo.ensure_indexes()
+
+            # Verify BM25 index health and auto-synchronize if persistent store is empty but active docs exist
+            try:
+                from app.api.dependencies import get_bm25_provider
+                bm25_prov = get_bm25_provider(settings)
+                if bm25_prov.count() == 0:
+                    active_tracks = await indexing_repo.get_all_active_tracking_records()
+                    if active_tracks:
+                        logger.info(
+                            "BM25 index is empty but MongoDB has %d active indexed document(s); auto-rebuilding BM25 index...",
+                            len(active_tracks),
+                        )
+                        from app.modules.indexing.provider import AzureOpenAIEmbeddingProvider
+                        from app.modules.indexing.repository import VectorIndexRepository
+                        from app.modules.indexing.service import IndexingService
+                        vector_repo = VectorIndexRepository(
+                            chroma_service=chroma_service,
+                            collection_name=settings.CHROMA_CHUNKS_COLLECTION_NAME,
+                        )
+                        embedding_provider = AzureOpenAIEmbeddingProvider(
+                            endpoint=settings.AZURE_OPENAI_ENDPOINT,
+                            api_key=settings.AZURE_OPENAI_API_KEY,
+                            api_version=settings.AZURE_OPENAI_API_VERSION,
+                            deployment_name=settings.AZURE_OPENAI_EMBEDDING_DEPLOYMENT,
+                            dimensions=settings.EMBEDDING_DIMENSIONS,
+                        )
+                        idx_svc = IndexingService(
+                            document_repo=doc_repo,
+                            chunk_repo=chunk_repo,
+                            indexing_repo=indexing_repo,
+                            vector_repo=vector_repo,
+                            embedding_provider=embedding_provider,
+                            bm25_provider=bm25_prov,
+                        )
+                        rebuilt_chunks = await idx_svc.rebuild_bm25_index()
+                        logger.info("BM25 index auto-rebuilt on startup: %d chunks indexed.", rebuilt_chunks)
+            except Exception as bm25_sync_err:
+                logger.warning("BM25 startup health check / auto-sync skipped or failed: %s", bm25_sync_err)
     except Exception as exc:
         logger.error("Failed to connect to MongoDB: %s", str(exc))
 

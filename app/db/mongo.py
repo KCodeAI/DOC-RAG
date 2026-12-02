@@ -61,6 +61,7 @@ class MongoDatabaseManager:
                 minPoolSize=min_pool_size,
                 maxPoolSize=max_pool_size,
                 serverSelectionTimeoutMS=timeout_ms,
+                maxIdleTimeMS=45000,
             )
             self._db_name = db_name
             self._db = self._client[db_name]

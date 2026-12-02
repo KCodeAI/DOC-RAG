@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import time
 from typing import Dict, List, Optional, Set, Tuple
 
 from app.api.dependencies import SchoolContext
@@ -10,6 +11,7 @@ from app.core.exceptions import GenerationException
 from app.core.logging_utils import TimedBlock
 from app.modules.context.schemas import ContextRequest, SourceCitation
 from app.modules.context.service import ContextService
+from app.modules.generation.greeting_handler import evaluate_conversational_intent
 from app.modules.generation.prompts import SYSTEM_PROMPT, build_user_prompt
 from app.modules.generation.provider import BaseLLMProvider
 from app.modules.generation.schemas import (
@@ -68,6 +70,15 @@ class AnswerService:
                 status_code=502,
             ) from exc
 
+    @staticmethod
+    def _collect_candidate_citation_tags(raw_answer: LLMAnswerRaw, answer_text: str) -> List[str]:
+        """Collect unique citation tags from both structured citations and in-text references."""
+        candidate_tags: List[str] = list(raw_answer.citations or [])
+        for tag in CITATION_REGEX.findall(answer_text):
+            if tag not in candidate_tags:
+                candidate_tags.append(tag)
+        return candidate_tags
+
     def _validate_and_map_citations(
         self,
         raw_answer: LLMAnswerRaw,
@@ -82,12 +93,7 @@ class AnswerService:
             clean_tag = re.sub(r"[\[\]]", "", item.citation_label).strip().lower()
             manifest_by_clean[clean_tag] = item
 
-        # Collect candidate tags from both structured citations array and in-text references
-        candidate_tags: List[str] = list(raw_answer.citations or [])
-        in_text_tags = CITATION_REGEX.findall(raw_answer.answer)
-        for tag in in_text_tags:
-            if tag not in candidate_tags:
-                candidate_tags.append(tag)
+        candidate_tags = self._collect_candidate_citation_tags(raw_answer, raw_answer.answer)
 
         validated_citations: List[CitationItem] = []
         unknown_citations: List[str] = []
@@ -138,6 +144,26 @@ class AnswerService:
         school_context: SchoolContext,
     ) -> AnswerResponse:
         """Execute end-to-end grounded question answering pipeline."""
+        # 0. Pre-retrieval Greeting / Conversational Intent Fast-Path
+        conv_result = evaluate_conversational_intent(request.question)
+        if conv_result.is_conversational and conv_result.response:
+            logger.info(
+                "Conversational intent '%s' detected; bypassing RAG for query: '%s'",
+                conv_result.intent_type,
+                request.question,
+            )
+            return AnswerResponse(
+                question=request.question,
+                answer=conv_result.response,
+                citations=[],
+                insufficient_evidence=False,
+                conflicting_evidence=False,
+                limitations=None,
+                context_tokens=0,
+                model_name="greeting_handler",
+                status="greeting",
+            )
+
         # 1. Reuse existing Phase 7 ContextService
         context_req = ContextRequest(
             question=request.question,
@@ -147,10 +173,12 @@ class AnswerService:
             token_budget=request.token_budget,
         )
 
+        retrieval_start = time.perf_counter()
         context_res = await self.context_service.build_context(
             request=context_req,
             school_context=school_context,
         )
+        retrieval_latency_ms = (time.perf_counter() - retrieval_start) * 1000.0
 
         model_name = self.llm_provider.get_model_name()
 
@@ -162,9 +190,27 @@ class AnswerService:
             or not context_res.source_manifest
         ):
             logger.info("No usable policy context found for question: '%s'", request.question)
+            empty_answer = (
+                "Hello! I am your HR Policy Assistant. The available HR policies do not provide "
+                "sufficient information to answer this question for your school context. "
+                "Please check with your HR department or try rephrasing your query."
+            )
+            self._emit_live_eval_log(
+                question=request.question,
+                school_context=school_context,
+                context_res=context_res,
+                answer_text=empty_answer,
+                raw_citation_tags=[],
+                validated_citations=[],
+                insufficient_evidence=True,
+                conflicting_evidence=False,
+                status="insufficient_evidence",
+                retrieval_latency_ms=retrieval_latency_ms,
+                generation_latency_ms=0.0,
+            )
             return AnswerResponse(
                 question=request.question,
-                answer="The available HR policies do not provide sufficient information to answer this question.",
+                answer=empty_answer,
                 citations=[],
                 insufficient_evidence=True,
                 conflicting_evidence=False,
@@ -182,12 +228,14 @@ class AnswerService:
         )
 
         # 4. LLM Generation
+        gen_start = time.perf_counter()
         async with TimedBlock(logger, "llm_generation") as timer:
             raw_text = await self.llm_provider.generate(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
             )
             timer.set_extra(model=model_name)
+        generation_latency_ms = (time.perf_counter() - gen_start) * 1000.0
 
         # 5. Parse and Validate Raw Output
         raw_answer = self._parse_llm_json(raw_text)
@@ -206,6 +254,8 @@ class AnswerService:
                 )
 
         # 6. Validate and Map Citations against Source Manifest
+        raw_citation_tags = self._collect_candidate_citation_tags(raw_answer, answer_text)
+
         validated_citations, citation_limitation = self._validate_and_map_citations(
             raw_answer=raw_answer,
             source_manifest=context_res.source_manifest,
@@ -222,6 +272,20 @@ class AnswerService:
 
         status_val = "insufficient_evidence" if raw_answer.insufficient_evidence else "success"
 
+        self._emit_live_eval_log(
+            question=request.question,
+            school_context=school_context,
+            context_res=context_res,
+            answer_text=answer_text,
+            raw_citation_tags=raw_citation_tags,
+            validated_citations=validated_citations,
+            insufficient_evidence=raw_answer.insufficient_evidence,
+            conflicting_evidence=raw_answer.conflicting_evidence,
+            status=status_val,
+            retrieval_latency_ms=retrieval_latency_ms,
+            generation_latency_ms=generation_latency_ms,
+        )
+
         return AnswerResponse(
             question=request.question,
             answer=answer_text,
@@ -233,3 +297,13 @@ class AnswerService:
             model_name=model_name,
             status=status_val,
         )
+
+    @staticmethod
+    def _emit_live_eval_log(**kwargs) -> None:
+        """Emit live evaluation debug logs safely without interrupting Q&A responses."""
+        try:
+            from app.modules.evaluation.debug_logger import log_live_qa_evaluation
+
+            log_live_qa_evaluation(**kwargs)
+        except Exception as exc:
+            logger.warning("Failed to emit live evaluation log: %s", exc)

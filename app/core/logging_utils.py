@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import contextvars
 import logging
+import re
 import time
 from typing import Any, Dict, Optional
 import uuid
@@ -29,6 +30,26 @@ def set_request_id(request_id: Optional[str] = None) -> str:
 def clear_request_id() -> None:
     """Reset the request_id context variable to default."""
     _request_id_ctx.set("-")
+
+
+def sanitize_log_text(text: Optional[str], max_length: int = 200) -> str:
+    """Sanitize and truncate text for safe single-line log emission.
+
+    - Replaces newlines (\r, \n) and control characters with spaces.
+    - Strips leading/trailing whitespace and collapses repeated spaces.
+    - Truncates to max_length with '...' indicator if truncated.
+    """
+    if not text:
+        return ""
+    # Replace newlines and carriage returns with spaces
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(text))
+    # Remove non-printable control characters
+    cleaned = "".join(ch for ch in cleaned if ch.isprintable() or ch == " ")
+    # Collapse multiple spaces
+    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    if len(cleaned) > max_length:
+        return cleaned[: max(0, max_length - 3)] + "..."
+    return cleaned
 
 
 def format_log_msg(

@@ -199,6 +199,24 @@ class Settings(BaseSettings):
         description="Constant k for Reciprocal Rank Fusion formula: 1 / (k + rank)",
     )
 
+    # Safe QA Question & Answer Logging Configuration
+    LOG_QA_CONTENT: bool = Field(
+        default=False,
+        description="Enable safe logging of QA question and final answer text",
+    )
+    LOG_QA_MAX_QUESTION_LENGTH: int = Field(
+        default=200,
+        ge=20,
+        le=2000,
+        description="Maximum character length for question in log emission",
+    )
+    LOG_QA_MAX_ANSWER_LENGTH: int = Field(
+        default=500,
+        ge=50,
+        le=5000,
+        description="Maximum character length for answer in log emission",
+    )
+
     # Retrieval Configuration
     DEFAULT_TOP_K: int = Field(
         default=5,

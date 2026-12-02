@@ -5,6 +5,10 @@ from app.modules.evaluation.dataset import (
     load_evaluation_dataset,
     save_evaluation_dataset,
 )
+from app.modules.evaluation.debug_logger import (
+    log_case_evaluation,
+    log_live_qa_evaluation,
+)
 from app.modules.evaluation.metrics import (
     calculate_citation_metrics,
     calculate_point_coverage,
@@ -41,6 +45,8 @@ __all__ = [
     "calculate_citation_metrics",
     "calculate_point_coverage",
     "load_evaluation_dataset",
+    "log_case_evaluation",
+    "log_live_qa_evaluation",
     "ndcg_at_k",
     "precision_at_k",
     "recall_at_k",

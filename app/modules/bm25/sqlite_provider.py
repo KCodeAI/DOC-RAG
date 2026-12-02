@@ -9,6 +9,7 @@ import sqlite3
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from app.core.exceptions import AppException
+from app.core.logging_utils import format_log_msg, sanitize_log_text
 from app.modules.bm25.base import BaseBM25IndexProvider
 from app.modules.bm25.schemas import BM25ChunkRecord, BM25SearchResult
 from app.schemas.common import current_utc_time
@@ -23,6 +24,8 @@ class SQLiteFTSBM25IndexProvider(BaseBM25IndexProvider):
         self.db_path = db_path
         self._is_memory = db_path == ":memory:"
         self._memory_con: Optional[sqlite3.Connection] = None
+        self.last_raw_matches: int = 0
+        self.last_filtered_matches: int = 0
 
         # 1. Verify SQLite FTS5 availability
         self._verify_fts5_support()
@@ -289,6 +292,20 @@ class SQLiteFTSBM25IndexProvider(BaseBM25IndexProvider):
             return []
 
         limit = max(1, top_k)
+
+        # 1. Count raw FTS5 matches (unfiltered by metadata) to provide visibility into keyword matching
+        raw_fts_matches = 0
+        try:
+            with self._get_connection() as con:
+                raw_row = con.execute("SELECT COUNT(*) AS c FROM bm25_fts WHERE bm25_fts MATCH ?", (fts_query,)).fetchone()
+                if raw_row:
+                    raw_fts_matches = int(raw_row["c"])
+        except Exception as exc:
+            logger.debug("Failed counting raw FTS5 matches for query '%s': %s", query, exc)
+
+        self.last_raw_matches = raw_fts_matches
+
+        # 2. Build filtered SQL query with tenant scoping and metadata filters
         where_clauses = ["bm25_fts MATCH ?"]
         params: List[Any] = [fts_query]
 
@@ -383,6 +400,17 @@ class SQLiteFTSBM25IndexProvider(BaseBM25IndexProvider):
         except Exception as exc:
             logger.error("Error executing SQLite BM25 search for query '%s': %s", query, exc)
             return []
+
+        self.last_filtered_matches = len(results)
+        logger.info(
+            format_log_msg(
+                module="bm25_search",
+                status="completed",
+                raw_fts_matches=raw_fts_matches,
+                filtered_matches=len(results),
+                query=f'"{sanitize_log_text(query, 100)}"',
+            )
+        )
 
         return results
 

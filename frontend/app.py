@@ -1,5 +1,26 @@
 """Streamlit Main Application — HR Policy RAG Playground."""
 
+import sys
+
+# Silence Windows asyncio WinError 10054 on WebSocket disconnect
+if sys.platform == "win32":
+    try:
+        from asyncio.proactor_events import _ProactorBasePipeTransport
+        from functools import wraps
+
+        _orig_call_conn_lost = _ProactorBasePipeTransport._call_connection_lost
+
+        @wraps(_orig_call_conn_lost)
+        def _silent_conn_lost(self, exc):
+            try:
+                _orig_call_conn_lost(self, exc)
+            except (ConnectionResetError, OSError):
+                pass
+
+        _ProactorBasePipeTransport._call_connection_lost = _silent_conn_lost
+    except Exception:
+        pass
+
 import os
 import streamlit as st
 from api_client import HRPolicyAPIClient

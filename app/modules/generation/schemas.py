@@ -107,7 +107,7 @@ class AnswerResponse(BaseModel):
     model_name: str = Field(description="Name or deployment ID of the generative model used")
     status: str = Field(
         default="success",
-        description="Generation status indicator ('success', 'insufficient_evidence', 'empty_context')",
+        description="Generation status indicator ('success', 'insufficient_evidence', 'empty_context', 'greeting')",
     )
     created_at: datetime = Field(
         default_factory=current_utc_time,

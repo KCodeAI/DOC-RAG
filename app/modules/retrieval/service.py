@@ -2,12 +2,13 @@
 
 import asyncio
 from datetime import datetime
+import json
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.api.dependencies import SchoolContext
 from app.core.exceptions import AppException, EmbeddingException
-from app.core.logging_utils import TimedBlock
+from app.core.logging_utils import TimedBlock, format_log_msg
 from app.modules.bm25.base import BaseBM25IndexProvider
 from app.modules.bm25.schemas import BM25SearchResult
 from app.modules.indexing.provider import BaseEmbeddingProvider
@@ -109,7 +110,8 @@ class RetrievalService:
             return []
         with TimedBlock(logger, "bm25_retrieval") as timer:
             results = self.bm25_provider.search(query=query, top_k=pool_size, filters=filters)
-            timer.set_extra(candidates=len(results))
+            raw_matches = getattr(self.bm25_provider, "last_raw_matches", len(results))
+            timer.set_extra(candidates=len(results), raw_fts_matches=raw_matches)
             return results
 
     async def retrieve(
@@ -412,6 +414,15 @@ class RetrievalService:
         """Validate raw ChromaDB dense candidates against authoritative MongoDB rules."""
         valid_chunks: List[RetrievedChunk] = []
         seen = seen_chunk_ids if seen_chunk_ids is not None else set()
+        total_evaluated = len(raw_ids)
+        rejection_counts: Dict[str, int] = {
+            "doc_not_found": 0,
+            "lifecycle_inactive": 0,
+            "generation_mismatch": 0,
+            "tenant_scope_mismatch": 0,
+            "employee_applicability_mismatch": 0,
+        }
+        candidate_school_ids: Set[str] = set()
 
         for i, vector_id in enumerate(raw_ids):
             meta = raw_metas[i] if i < len(raw_metas) else {}
@@ -431,6 +442,7 @@ class RetrievalService:
                 doc_cache[doc_id] = await self.document_repo.get_by_id(doc_id)
             doc_record = doc_cache[doc_id]
             if not doc_record:
+                rejection_counts["doc_not_found"] += 1
                 logger.debug("Rejected dense candidate %s: document %s not found", chunk_id, doc_id)
                 continue
 
@@ -439,6 +451,7 @@ class RetrievalService:
                 doc_record, as_of_date=understanding.as_of_date
             )
             if not is_active:
+                rejection_counts["lifecycle_inactive"] += 1
                 logger.debug("Rejected dense candidate %s: %s", chunk_id, status_reason)
                 continue
 
@@ -454,16 +467,22 @@ class RetrievalService:
                 tracking_record=tracking_record,
             )
             if not is_gen_valid:
+                rejection_counts["generation_mismatch"] += 1
                 logger.debug("Rejected dense candidate %s: %s", chunk_id, gen_reason)
                 continue
 
             # Tenant Scope
             if not self.policy_filter.is_tenant_scope_applicable(meta, school_context):
+                rejection_counts["tenant_scope_mismatch"] += 1
+                cand_school = meta.get("school_id") or (doc_record.get("school_id") if doc_record else None)
+                if cand_school:
+                    candidate_school_ids.add(str(cand_school))
                 logger.debug("Rejected dense candidate %s: tenant scope mismatch", chunk_id)
                 continue
 
             # Employee Applicability
             if not self.policy_filter.is_employee_applicable(meta, understanding.employee_context):
+                rejection_counts["employee_applicability_mismatch"] += 1
                 logger.debug("Rejected dense candidate %s: employee applicability mismatch", chunk_id)
                 continue
 
@@ -500,6 +519,22 @@ class RetrievalService:
             seen.add(chunk_id)
             valid_chunks.append(chunk)
 
+        total_rejected = total_evaluated - len(valid_chunks)
+        if total_evaluated > 0:
+            rejection_details = {k: v for k, v in rejection_counts.items() if v > 0}
+            logger.info(
+                format_log_msg(
+                    module="dense_validation",
+                    status="completed",
+                    evaluated=total_evaluated,
+                    valid_chunks=len(valid_chunks),
+                    rejected=total_rejected,
+                    rejections=json.dumps(rejection_details) if rejection_details else "none",
+                    query_school=school_context.school_id or "unspecified",
+                    candidate_schools=list(candidate_school_ids)[:5] if candidate_school_ids else "[]",
+                )
+            )
+
         return valid_chunks, seen
 
     async def _validate_bm25_candidates(
@@ -514,6 +549,15 @@ class RetrievalService:
         """Validate raw SQLite BM25 candidates against authoritative MongoDB rules."""
         valid_chunks: List[RetrievedChunk] = []
         seen = seen_chunk_ids if seen_chunk_ids is not None else set()
+        total_evaluated = len(bm25_results)
+        rejection_counts: Dict[str, int] = {
+            "doc_not_found": 0,
+            "lifecycle_inactive": 0,
+            "generation_mismatch": 0,
+            "tenant_scope_mismatch": 0,
+            "employee_applicability_mismatch": 0,
+        }
+        candidate_school_ids: Set[str] = set()
 
         for res in bm25_results:
             chunk_id = res.chunk_id
@@ -529,6 +573,7 @@ class RetrievalService:
                 doc_cache[doc_id] = await self.document_repo.get_by_id(doc_id)
             doc_record = doc_cache[doc_id]
             if not doc_record:
+                rejection_counts["doc_not_found"] += 1
                 logger.debug("Rejected BM25 candidate %s: document %s not found", chunk_id, doc_id)
                 continue
 
@@ -537,6 +582,7 @@ class RetrievalService:
                 doc_record, as_of_date=understanding.as_of_date
             )
             if not is_active:
+                rejection_counts["lifecycle_inactive"] += 1
                 logger.debug("Rejected BM25 candidate %s: %s", chunk_id, status_reason)
                 continue
 
@@ -551,6 +597,7 @@ class RetrievalService:
                 tracking_record=tracking_record,
             )
             if not is_gen_valid:
+                rejection_counts["generation_mismatch"] += 1
                 logger.debug("Rejected BM25 candidate %s: %s", chunk_id, gen_reason)
                 continue
 
@@ -563,6 +610,9 @@ class RetrievalService:
                 "is_global": res.is_global,
             }
             if not self.policy_filter.is_tenant_scope_applicable(cand_meta, school_context):
+                rejection_counts["tenant_scope_mismatch"] += 1
+                if res.school_id:
+                    candidate_school_ids.add(str(res.school_id))
                 logger.debug("Rejected BM25 candidate %s: tenant scope mismatch", chunk_id)
                 continue
 
@@ -573,6 +623,7 @@ class RetrievalService:
                 "department": res.department,
             }
             if not self.policy_filter.is_employee_applicable(emp_meta, understanding.employee_context):
+                rejection_counts["employee_applicability_mismatch"] += 1
                 logger.debug("Rejected BM25 candidate %s: employee applicability mismatch", chunk_id)
                 continue
 
@@ -601,5 +652,21 @@ class RetrievalService:
             )
             seen.add(chunk_id)
             valid_chunks.append(chunk)
+
+        total_rejected = total_evaluated - len(valid_chunks)
+        if total_evaluated > 0:
+            rejection_details = {k: v for k, v in rejection_counts.items() if v > 0}
+            logger.info(
+                format_log_msg(
+                    module="bm25_validation",
+                    status="completed",
+                    evaluated=total_evaluated,
+                    valid_chunks=len(valid_chunks),
+                    rejected=total_rejected,
+                    rejections=json.dumps(rejection_details) if rejection_details else "none",
+                    query_school=school_context.school_id or "unspecified",
+                    candidate_schools=list(candidate_school_ids)[:5] if candidate_school_ids else "[]",
+                )
+            )
 
         return valid_chunks, seen

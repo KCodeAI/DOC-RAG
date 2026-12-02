@@ -63,14 +63,23 @@ class HRPolicyAPIClient:
         logger.error("API error (%s): %s", error_code, error_msg)
         raise APIClientError(message=f"[{error_code}] {error_msg}", status_code=response.status_code, details=details)
 
+    def _create_client(self, timeout_override: Optional[float] = None) -> httpx.Client:
+        """Create an HTTP client configured with retries for transient Windows socket drops."""
+        transport = httpx.HTTPTransport(retries=2)
+        return httpx.Client(
+            timeout=timeout_override or self.timeout,
+            transport=transport,
+            limits=httpx.Limits(max_keepalive_connections=5, max_connections=20),
+        )
+
     def check_health(self) -> Dict[str, Any]:
         """Verify FastAPI connectivity and health status."""
         url = f"{self.base_url}/health"
         try:
-            with httpx.Client(timeout=5.0) as client:
+            with self._create_client(timeout_override=5.0) as client:
                 res = client.get(url)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(
                 f"Cannot connect to backend service at {self.base_url}. Ensure FastAPI is running.",
                 status_code=503,
@@ -99,10 +108,10 @@ class HRPolicyAPIClient:
             body["as_of_date"] = as_of_date
 
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._create_client() as client:
                 res = client.post(url, json=body, headers=headers)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error querying answer: {exc}", status_code=503) from exc
 
     def inspect_retrieval(
@@ -123,10 +132,10 @@ class HRPolicyAPIClient:
             body["employee_context"] = employee_context
 
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._create_client() as client:
                 res = client.post(url, json=body, headers=headers)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error inspecting retrieval: {exc}", status_code=503) from exc
 
     def inspect_context(
@@ -149,10 +158,10 @@ class HRPolicyAPIClient:
             body["employee_context"] = employee_context
 
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._create_client() as client:
                 res = client.post(url, json=body, headers=headers)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error inspecting context: {exc}", status_code=503) from exc
 
     def upload_document(
@@ -176,60 +185,60 @@ class HRPolicyAPIClient:
                     data[k] = str(v)
 
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._create_client() as client:
                 res = client.post(url, data=data, files=files)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error uploading document: {exc}", status_code=503) from exc
 
     def extract_document(self, document_id: str) -> Dict[str, Any]:
         """Trigger PDF extraction via POST /api/v1/documents/{document_id}/extract."""
         url = f"{self.base_url}/documents/{document_id}/extract"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._create_client() as client:
                 res = client.post(url)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error extracting document: {exc}", status_code=503) from exc
 
     def process_document(self, document_id: str) -> Dict[str, Any]:
         """Trigger text cleaning/normalization via POST /api/v1/documents/{document_id}/process."""
         url = f"{self.base_url}/documents/{document_id}/process"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._create_client() as client:
                 res = client.post(url)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error processing document: {exc}", status_code=503) from exc
 
     def chunk_document(self, document_id: str) -> Dict[str, Any]:
         """Trigger document chunking via POST /api/v1/documents/{document_id}/chunk."""
         url = f"{self.base_url}/documents/{document_id}/chunk"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._create_client() as client:
                 res = client.post(url)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error chunking document: {exc}", status_code=503) from exc
 
     def index_document(self, document_id: str) -> Dict[str, Any]:
         """Trigger embedding and vector indexing via POST /api/v1/documents/{document_id}/index."""
         url = f"{self.base_url}/documents/{document_id}/index"
         try:
-            with httpx.Client(timeout=self.timeout * 2) as client:
+            with self._create_client(timeout_override=self.timeout * 2) as client:
                 res = client.post(url)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error indexing document: {exc}", status_code=503) from exc
 
     def get_indexing_status(self, document_id: str) -> Dict[str, Any]:
         """Fetch indexing status via GET /api/v1/documents/{document_id}/index-status."""
         url = f"{self.base_url}/documents/{document_id}/index-status"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._create_client() as client:
                 res = client.get(url)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error fetching indexing status: {exc}", status_code=503) from exc
 
     def list_documents(
@@ -245,18 +254,18 @@ class HRPolicyAPIClient:
             params["school_id"] = school_id
 
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._create_client() as client:
                 res = client.get(url, params=params)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error listing documents: {exc}", status_code=503) from exc
 
     def delete_document(self, document_id: str) -> Dict[str, Any]:
         """Delete document via DELETE /api/v1/documents/{document_id}."""
         url = f"{self.base_url}/documents/{document_id}"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._create_client() as client:
                 res = client.delete(url)
                 return self._handle_response(res)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, ConnectionResetError) as exc:
             raise APIClientError(f"Network error deleting document: {exc}", status_code=503) from exc

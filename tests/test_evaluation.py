@@ -142,6 +142,10 @@ def test_recall_at_k_calculation():
     # Empty target set
     assert recall_at_k(retrieved, set(), k=3) == 1.0
 
+    # Duplicate document IDs (multiple chunks from same PDF) must not exceed 1.0
+    dup_retrieved = ["doc-A", "doc-A", "doc-A"]
+    assert recall_at_k(dup_retrieved, {"doc-A"}, k=3) == 1.0
+
 
 def test_reciprocal_rank_calculation():
     """Verify Reciprocal Rank calculation."""
@@ -169,6 +173,10 @@ def test_ndcg_at_k_calculation():
     # Zero relevant items retrieved
     none_found = ["doc-X", "doc-Y"]
     assert ndcg_at_k(none_found, relevant, k=2) == 0.0
+
+    # Duplicate document IDs (multiple chunks from same PDF) must stay in [0.0, 1.0]
+    assert ndcg_at_k(["doc-A", "doc-A", "doc-A"], {"doc-A"}, k=3) == 1.0
+    assert 0.0 < ndcg_at_k(["doc-X", "doc-A", "doc-A"], {"doc-A"}, k=3) < 1.0
 
 
 def test_point_coverage_calculation():
@@ -467,3 +475,293 @@ async def test_evaluation_runner_failure_handling():
     case_res = summary.case_results[0]
     assert case_res.passed is False
     assert any("Database failure" in r for r in case_res.failure_reasons)
+
+
+# ==============================================================================
+# 5. Per-Question Evaluation Debug Logger Tests
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_debug_logger_emits_per_question_logs_from_runner(caplog):
+    """Verify EvaluationRunner calls log_case_evaluation and emits per-question metrics."""
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="app.modules.evaluation.debug")
+
+    tc = EvaluationTestCase(
+        id="TC-LOG-001",
+        name="Logging Check",
+        question="How many sick leave days are allowed?",
+        school_context={"school_id": "sch-01"},
+        expected_document_ids=["doc-1"],
+        expected_answer_points=["12 days"],
+        expected_citations=["[Source 1]"],
+    )
+    dataset = EvaluationDataset(version="1.0", description="Log test", test_cases=[tc])
+
+    mock_context_svc = MagicMock(spec=ContextService)
+    mock_context_svc.build_context = AsyncMock(
+        return_value=ContextResponse(
+            query_understanding=QueryUnderstandingResult(
+                original_query=tc.question,
+                normalized_query=tc.question,
+                intent="leave",
+            ),
+            ranked_chunks=[
+                RankedChunk(
+                    chunk_id="chk-1",
+                    document_id="doc-1",
+                    document_name="Leave Policy",
+                    document_type="policy",
+                    version=1,
+                    content="Staff get 12 days sick leave.",
+                    heading="Sick Leave",
+                    heading_path=["Leave"],
+                    page_start=1,
+                    page_end=1,
+                    similarity_score=0.91,
+                    rerank_score=0.95,
+                    lexical_score=0.80,
+                    heading_score=0.90,
+                    original_rank=1,
+                    rerank_rank=1,
+                )
+            ],
+            assembled_context="[Source 1] Staff get 12 days sick leave.",
+            source_manifest=[
+                SourceCitation(
+                    citation_index=1,
+                    citation_label="[Source 1]",
+                    citation_reference="[Source 1: Leave Policy, page 1]",
+                    document_id="doc-1",
+                    document_name="Leave Policy",
+                    version=1,
+                    chunk_id="chk-1",
+                    page_start=1,
+                    page_end=1,
+                )
+            ],
+            total_tokens=25,
+            token_budget=2000,
+            selected_chunks_count=1,
+            skipped_chunks_count=0,
+            status="success",
+        )
+    )
+
+    runner = EvaluationRunner(context_service=mock_context_svc)
+    await runner.run_dataset(dataset, evaluate_answer=False)
+
+    log_text = caplog.text
+    assert "[EVALUATION DEBUG LOGGER - BENCHMARK CASE: TC-LOG-001 | PASS]" in log_text
+    assert "relevant_hits=1" in log_text
+    assert "docs_matched=1/1" in log_text
+    assert "P@1=1.00" in log_text
+    assert "Metric Calculation:" in log_text
+    assert "P@1            : 1 / 1 = 1.00" in log_text
+    assert "R@3            : 1 / 1 = 1.00" in log_text
+    assert "MRR            : 1 / 1 = 1.00" in log_text
+    assert "context_tokens=25" in log_text
+    assert "Retrieved Chunks:" in log_text
+
+
+@pytest.mark.asyncio
+async def test_live_qa_evaluation_logger_called_on_answer_generation(caplog, tmp_path):
+    """Verify AnswerService emits [LIVE_EVAL] and [LIVE_EVAL:BENCHMARK_MATCH] diagnostics."""
+    import logging
+    from app.modules.evaluation.debug_logger import log_live_qa_evaluation
+
+    caplog.set_level(logging.DEBUG, logger="app.modules.evaluation.debug")
+
+    # Create a small benchmark dataset containing the live question
+    bench_file = tmp_path / "bench.json"
+    bench_dataset = EvaluationDataset(
+        version="1.0.0",
+        description="Live match test",
+        test_cases=[
+            EvaluationTestCase(
+                id="TC-LIVE-001",
+                name="Casual Leave",
+                question="What is the casual leave entitlement?",
+                expected_document_ids=["doc-cl"],
+                expected_answer_points=["10 days"],
+                expected_citations=["[Source 1]"],
+            )
+        ],
+    )
+    save_evaluation_dataset(bench_dataset, bench_file)
+
+    ctx_res = ContextResponse(
+        query_understanding=QueryUnderstandingResult(
+            original_query="What is the casual leave entitlement?",
+            normalized_query="What is the casual leave entitlement?",
+            intent="leave",
+        ),
+        ranked_chunks=[
+            RankedChunk(
+                chunk_id="chk-cl-1",
+                document_id="doc-cl",
+                document_name="Casual Leave Policy",
+                document_type="policy",
+                version=1,
+                content="Employees get 10 days of casual leave.",
+                heading="Casual Leave",
+                heading_path=["Leave"],
+                page_start=2,
+                page_end=2,
+                similarity_score=0.88,
+                rerank_score=0.92,
+                lexical_score=0.75,
+                heading_score=0.85,
+                original_rank=1,
+                rerank_rank=1,
+            )
+        ],
+        assembled_context="[Source 1] Employees get 10 days of casual leave.",
+        source_manifest=[
+            SourceCitation(
+                citation_index=1,
+                citation_label="[Source 1]",
+                citation_reference="[Source 1: Casual Leave Policy, page 2]",
+                document_id="doc-cl",
+                document_name="Casual Leave Policy",
+                version=1,
+                chunk_id="chk-cl-1",
+                page_start=2,
+                page_end=2,
+            )
+        ],
+        total_tokens=40,
+        token_budget=2000,
+        selected_chunks_count=1,
+        skipped_chunks_count=0,
+        status="success",
+    )
+
+    log_live_qa_evaluation(
+        question="What is the casual leave entitlement?",
+        school_context=MagicMock(school_id="sch-01", group_id="grp-01"),
+        context_res=ctx_res,
+        answer_text="Employees are entitled to 10 days [Source 1].",
+        raw_citation_tags=["[Source 1]", "[Source 99]"],
+        validated_citations=[
+            CitationItem(
+                citation_label="[Source 1]",
+                citation_reference="[Source 1: Casual Leave Policy, page 2]",
+                document_id="doc-cl",
+                document_name="Casual Leave Policy",
+                version=1,
+                page_start=2,
+                page_end=2,
+            )
+        ],
+        insufficient_evidence=False,
+        conflicting_evidence=False,
+        status="success",
+        retrieval_latency_ms=42.5,
+        generation_latency_ms=310.0,
+        dataset_path=bench_file,
+    )
+
+    log_text = caplog.text
+    assert "[EVALUATION DEBUG LOGGER - LIVE Q&A]" in log_text
+    assert "chunks_retrieved=1 | selected=1 | skipped=0" in log_text
+    assert "sim(top=0.880, avg=0.880)" in log_text
+    assert "valid_rate=0.50" in log_text
+    assert "['[Source 99]']" in log_text
+    assert "Benchmark Match: TC-LIVE-001" in log_text
+    assert "Metric Calculation:" in log_text
+    assert "P@1            : 1 / 1 = 1.00" in log_text
+    assert "nDCG@3         : DCG=1.0000 / IDCG=1.0000 = 1.00" in log_text
+    assert "PointCov=1.00" in log_text
+
+
+@pytest.mark.asyncio
+async def test_answer_service_triggers_live_evaluation_log(caplog):
+    """Verify AnswerService.generate_answer() invokes log_live_qa_evaluation automatically."""
+    import logging
+    from app.api.dependencies import SchoolContext
+    from app.modules.generation.provider import BaseLLMProvider
+    from app.modules.generation.schemas import AnswerRequest
+
+    caplog.set_level(logging.INFO, logger="app.modules.evaluation.debug")
+
+    mock_context_svc = MagicMock(spec=ContextService)
+    mock_context_svc.build_context = AsyncMock(
+        return_value=ContextResponse(
+            query_understanding=QueryUnderstandingResult(
+                original_query="What is the probation period?",
+                normalized_query="What is the probation period?",
+                intent="employment",
+            ),
+            ranked_chunks=[
+                RankedChunk(
+                    chunk_id="chk-prob-1",
+                    document_id="doc-prob",
+                    document_name="HR Manual",
+                    document_type="policy",
+                    version=1,
+                    content="Probation period is 6 months.",
+                    heading="Probation",
+                    heading_path=["Employment", "Probation"],
+                    page_start=3,
+                    page_end=3,
+                    similarity_score=0.84,
+                    rerank_score=0.90,
+                    lexical_score=0.70,
+                    heading_score=0.80,
+                    original_rank=1,
+                    rerank_rank=1,
+                )
+            ],
+            assembled_context="[Source 1] Probation period is 6 months.",
+            source_manifest=[
+                SourceCitation(
+                    citation_index=1,
+                    citation_label="[Source 1]",
+                    citation_reference="[Source 1: HR Manual, page 3]",
+                    document_id="doc-prob",
+                    document_name="HR Manual",
+                    version=1,
+                    chunk_id="chk-prob-1",
+                    page_start=3,
+                    page_end=3,
+                )
+            ],
+            total_tokens=30,
+            token_budget=2000,
+            selected_chunks_count=1,
+            skipped_chunks_count=0,
+            status="success",
+        )
+    )
+
+    mock_llm = MagicMock(spec=BaseLLMProvider)
+    mock_llm.get_model_name.return_value = "mock-gpt-4o"
+    mock_llm.generate = AsyncMock(
+        return_value=json.dumps({
+            "answer": "The probation period is 6 months [Source 1].",
+            "citations": ["[Source 1]"],
+            "insufficient_evidence": False,
+            "conflicting_evidence": False,
+            "limitations": None,
+        })
+    )
+
+    service = AnswerService(context_service=mock_context_svc, llm_provider=mock_llm)
+    res = await service.generate_answer(
+        AnswerRequest(question="What is the probation period?"),
+        SchoolContext(school_id="sch-01", group_id="grp-01"),
+    )
+
+    assert res.status == "success"
+    assert "[EVALUATION DEBUG LOGGER - LIVE Q&A]" in caplog.text
+    assert "Benchmark Match: None (live query; P@K/MRR/nDCG require ground truth in dataset_v1.json)" in caplog.text
+    assert "Retrieved Chunks:" in caplog.text
+    assert "[1] [SELECTED] HR Manual" in caplog.text
+    assert "Probation period is 6 months." in caplog.text
+    assert "chunks_retrieved=1 | selected=1 | skipped=0" in caplog.text
+    assert "sim(top=0.840, avg=0.840)" in caplog.text
+    assert "30 / 2000 tokens" in caplog.text
+    assert "valid_rate=1.00" in caplog.text

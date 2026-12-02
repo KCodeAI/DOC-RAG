@@ -11,6 +11,7 @@ import numpy as np
 from app.api.dependencies import SchoolContext
 from app.modules.context.service import ContextService
 from app.modules.evaluation.answer_evaluator import AnswerEvaluator
+from app.modules.evaluation.debug_logger import log_case_evaluation
 from app.modules.evaluation.retrieval_evaluator import RetrievalEvaluator
 from app.modules.evaluation.schemas import (
     AggregateAnswerMetrics,
@@ -75,6 +76,11 @@ class EvaluationRunner:
 
         retrieved_chunks = []
         manifest_labels: Set[str] = set()
+        selected_chunk_ids: Optional[Set[str]] = None
+        context_tokens = 0
+        selected_chunks_count: Optional[int] = None
+        skipped_chunks_count: Optional[int] = None
+        context_preview = ""
 
         # Step 1: Retrieval Evaluation
         try:
@@ -91,6 +97,13 @@ class EvaluationRunner:
                 retrieval_latency = (time.perf_counter() - retrieval_start) * 1000
                 retrieved_chunks = ctx_res.ranked_chunks
                 manifest_labels = {c.citation_label for c in ctx_res.source_manifest}
+                selected_chunk_ids = {
+                    str(c.chunk_id) for c in ctx_res.source_manifest if getattr(c, "chunk_id", None)
+                }
+                context_tokens = getattr(ctx_res, "total_tokens", 0) or 0
+                selected_chunks_count = getattr(ctx_res, "selected_chunks_count", None)
+                skipped_chunks_count = getattr(ctx_res, "skipped_chunks_count", None)
+                context_preview = getattr(ctx_res, "assembled_context", "") or ""
             elif self.retrieval_service is not None:
                 ret_req = RetrievalRequest(
                     question=test_case.question,
@@ -174,7 +187,7 @@ class EvaluationRunner:
         total_latency = retrieval_latency + generation_latency
         passed = (len(failure_reasons) == 0)
 
-        return CaseEvaluationResult(
+        case_result = CaseEvaluationResult(
             case_id=test_case.id,
             name=test_case.name,
             question=test_case.question,
@@ -192,6 +205,20 @@ class EvaluationRunner:
             total_latency_ms=round(total_latency, 2),
             error_message="; ".join(failure_reasons) if failure_reasons else None,
         )
+
+        log_case_evaluation(
+            test_case=test_case,
+            result=case_result,
+            retrieved_chunks=retrieved_chunks,
+            context_tokens=context_tokens,
+            selected_chunks_count=selected_chunks_count,
+            skipped_chunks_count=skipped_chunks_count,
+            context_preview=context_preview,
+            manifest_labels=manifest_labels,
+            selected_chunk_ids=selected_chunk_ids,
+        )
+
+        return case_result
 
     async def run_dataset(
         self,

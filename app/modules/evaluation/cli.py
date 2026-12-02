@@ -83,8 +83,16 @@ async def main_async() -> int:
         action="store_true",
         help="Use mock pipeline services (for dry-runs or test environments)",
     )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable DEBUG logs for per-question retrieval, context, and answer metrics",
+    )
 
     args = parser.parse_args()
+    if args.verbose:
+        logging.getLogger().setLevel(logging.DEBUG)
     dataset_path = Path(args.dataset)
     output_dir = Path(args.output_dir)
 
@@ -214,24 +222,38 @@ async def main_async() -> int:
         answer_service = mock_answer_svc
     else:
         logger.info("Initializing live production services...")
+        from app.api.dependencies import get_bm25_provider, reset_bm25_provider
         from app.config import get_settings
         from app.db.chroma import ChromaDBService
-        from app.db.mongo import MongoManager
+        from app.db.mongo import MongoDatabaseManager
         from app.modules.context.router import get_context_service
         from app.modules.generation.router import get_answer_service
         from app.modules.retrieval.router import get_retrieval_service
 
         settings = get_settings()
-        mongo_mgr = MongoManager(settings=settings)
-        await mongo_mgr.connect()
-        db = mongo_mgr.get_database()
+        mongo_mgr = MongoDatabaseManager()
+        await mongo_mgr.connect(
+            uri=settings.MONGODB_URL,
+            db_name=settings.MONGODB_DB_NAME,
+            min_pool_size=settings.MONGODB_MIN_POOL_SIZE,
+            max_pool_size=settings.MONGODB_MAX_POOL_SIZE,
+            timeout_ms=settings.MONGODB_TIMEOUT_MS,
+        )
+        db = mongo_mgr.db
 
-        chroma_svc = ChromaDBService(persist_directory=settings.CHROMA_PERSIST_DIRECTORY)
-        chroma_svc.initialize()
+        chroma_svc = ChromaDBService()
+        chroma_svc.initialize(settings.CHROMA_PERSIST_DIRECTORY)
+        bm25_provider = get_bm25_provider(settings=settings)
 
-        retrieval_service = get_retrieval_service(db=db, chroma=chroma_svc, settings=settings)
+        retrieval_service = get_retrieval_service(
+            db=db,
+            chroma=chroma_svc,
+            bm25=bm25_provider,
+            settings=settings,
+        )
         context_service = get_context_service(retrieval_service=retrieval_service, settings=settings)
-        answer_service = get_answer_service(context_service=context_service, settings=settings)
+        if not args.no_answer_eval:
+            answer_service = get_answer_service(context_service=context_service, settings=settings)
 
     runner = EvaluationRunner(
         retrieval_service=retrieval_service,
@@ -240,7 +262,13 @@ async def main_async() -> int:
     )
 
     logger.info("Executing evaluation on %d test cases...", len(dataset.test_cases))
-    summary = await runner.run_dataset(dataset, evaluate_answer=not args.no_answer_eval)
+    try:
+        summary = await runner.run_dataset(dataset, evaluate_answer=not args.no_answer_eval)
+    finally:
+        if not args.mock:
+            await mongo_mgr.close()
+            chroma_svc.close()
+            reset_bm25_provider()
 
     # Print Report
     _print_summary_table(summary)

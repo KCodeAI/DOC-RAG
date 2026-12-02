@@ -55,6 +55,7 @@ from app.core.logging_utils import (  # noqa: E402
     log_operation_completed,
     log_operation_failed,
     log_operation_start,
+    sanitize_log_text,
     set_request_id,
 )
 

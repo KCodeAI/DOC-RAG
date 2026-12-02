@@ -38,8 +38,8 @@ def recall_at_k(retrieved: List[str], relevant: Set[str], k: int) -> float:
         return 0.0
 
     top_k = retrieved[:k]
-    hits = sum(1 for item in top_k if item in relevant)
-    return round(hits / len(relevant), 4)
+    unique_hits = len(set(top_k) & relevant)
+    return round(unique_hits / len(relevant), 4)
 
 
 def reciprocal_rank(retrieved: List[str], relevant: Set[str]) -> float:
@@ -62,11 +62,13 @@ def ndcg_at_k(retrieved: List[str], relevant: Set[str], k: int) -> float:
 
     top_k = retrieved[:k]
 
-    # DCG calculation
+    # DCG calculation (count each relevant document at its highest rank only)
     dcg = 0.0
+    seen_relevant: Set[str] = set()
     for idx, item in enumerate(top_k, start=1):
-        rel = 1.0 if item in relevant else 0.0
-        dcg += rel / math.log2(idx + 1)
+        if item in relevant and item not in seen_relevant:
+            seen_relevant.add(item)
+            dcg += 1.0 / math.log2(idx + 1)
 
     # Ideal DCG calculation
     idcg = 0.0

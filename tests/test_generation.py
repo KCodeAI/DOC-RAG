@@ -665,3 +665,87 @@ def test_all_three_query_endpoints_remain_accessible():
         app.dependency_overrides.pop(get_retrieval_service, None)
         app.dependency_overrides.pop(get_context_service, None)
         app.dependency_overrides.pop(get_answer_service, None)
+
+
+# ==============================================================================
+# GREETING HANDLER & CONVERSATIONAL INTENT TESTS
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("greeting", ["hi", "Hello!", "Good morning", "hey there", "namaste"])
+async def test_pure_greeting_bypasses_rag_and_llm(greeting: str):
+    """Verify pure greetings return an instant friendly response without calling retrieval or LLM."""
+    mock_context_service = MagicMock(spec=ContextService)
+    mock_context_service.build_context = AsyncMock()
+    mock_llm_provider = MagicMock(spec=BaseLLMProvider)
+    mock_llm_provider.generate = AsyncMock()
+
+    service = AnswerService(
+        context_service=mock_context_service,
+        llm_provider=mock_llm_provider,
+    )
+
+    req = AnswerRequest(question=greeting)
+    res = await service.generate_answer(req, SchoolContext(school_id="sch-01"))
+
+    mock_context_service.build_context.assert_not_called()
+    mock_llm_provider.generate.assert_not_called()
+    assert res.status == "greeting"
+    assert res.insufficient_evidence is False
+    assert res.context_tokens == 0
+    assert res.citations == []
+    assert "HR Policy Assistant" in res.answer
+
+
+@pytest.mark.asyncio
+async def test_thanks_and_identity_and_farewell_intents():
+    """Verify thanks, identity, and farewell queries are handled conversationally."""
+    mock_context_service = MagicMock(spec=ContextService)
+    mock_context_service.build_context = AsyncMock()
+    mock_llm_provider = MagicMock(spec=BaseLLMProvider)
+    mock_llm_provider.generate = AsyncMock()
+
+    service = AnswerService(
+        context_service=mock_context_service,
+        llm_provider=mock_llm_provider,
+    )
+
+    thanks_res = await service.generate_answer(AnswerRequest(question="Thank you!"), SchoolContext(school_id="sch-01"))
+    assert thanks_res.status == "greeting"
+    assert "welcome" in thanks_res.answer.lower()
+
+    identity_res = await service.generate_answer(AnswerRequest(question="Who are you?"), SchoolContext(school_id="sch-01"))
+    assert identity_res.status == "greeting"
+    assert "HR Policy Assistant" in identity_res.answer
+
+    bye_res = await service.generate_answer(AnswerRequest(question="Goodbye"), SchoolContext(school_id="sch-01"))
+    assert bye_res.status == "greeting"
+    assert "Goodbye" in bye_res.answer
+
+    mock_context_service.build_context.assert_not_called()
+    mock_llm_provider.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mixed_query",
+    [
+        "Hi, what is the sick leave policy?",
+        "Hello, leave rules?",
+        "Good morning, how many casual leaves do we get?",
+    ],
+)
+async def test_greeting_plus_question_routes_to_rag(mixed_query: str):
+    """Verify queries combining a greeting with a policy question are NOT intercepted and route to RAG."""
+    from app.modules.generation.greeting_handler import evaluate_conversational_intent
+
+    result = evaluate_conversational_intent(mixed_query)
+    assert result.is_conversational is False
+
+
+def test_system_prompt_includes_greeting_courtesy_rule():
+    """Verify SYSTEM_PROMPT instructs the LLM on greeting + question handling."""
+    from app.modules.generation.prompts import SYSTEM_PROMPT
+
+    assert "GREETING & COURTESY" in SYSTEM_PROMPT
