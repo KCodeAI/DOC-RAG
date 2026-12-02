@@ -88,7 +88,8 @@ def _extract_chunk_diagnostics(
         lex_str = f"{lex:.3f}" if lex is not None else "n/a"
         head_str = f"{heading_sc:.3f}" if heading_sc is not None else "n/a"
         section = " > ".join(heading_path) if isinstance(heading_path, list) and heading_path else (heading or "n/a")
-        text_preview = sanitize_log_text(content if isinstance(content, str) else "", 220)
+        raw_content = (content if isinstance(content, str) else "").strip()
+        full_text = raw_content.replace("\n", "\n                 ") if raw_content else ""
         status_badge = ""
         if selected_chunk_ids is not None:
             status_badge = " [SELECTED]" if str(chunk_id) in selected_chunk_ids else " [SKIPPED]"
@@ -97,7 +98,7 @@ def _extract_chunk_diagnostics(
             f"sim={sim_str}  rerank={rerank_str}  lex={lex_str}  head={head_str}\n"
             f"      Chunk ID : {chunk_id}\n"
             f"      Section  : {section}\n"
-            f"      Text     : {text_preview}"
+            f"      Text     : {full_text}"
         )
 
     return {
